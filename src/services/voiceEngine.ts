@@ -1,0 +1,495 @@
+import { GoogleGenAI } from '@google/genai';
+import { sanitizeForSpeech } from '../ai/systemPrompt.ts';
+import {
+  INTERACTIONS_FUNCTION_TOOLS,
+  ToolExecutionCallbacks,
+  executeToolCall,
+} from '../ai/tools.ts';
+import { AppState, ScheduleBlock } from '../types/domain.ts';
+import { formatNaturalTime, formatTimeShort } from '../utils/time.ts';
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  0: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((ev: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
+
+declare global {
+  interface Window {
+    SpeechRecognition?: SpeechRecognitionConstructor;
+    webkitSpeechRecognition?: SpeechRecognitionConstructor;
+  }
+}
+
+export function isSpeechRecognitionSupported(): boolean {
+  return Boolean(
+    typeof window !== 'undefined' &&
+      (window.SpeechRecognition || window.webkitSpeechRecognition)
+  );
+}
+
+export function stopSpeakingImmediately(): void {
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    window.speechSynthesis.cancel();
+  }
+}
+
+export function speakWithBargeIn(
+  rawText: string,
+  enabled: boolean = true,
+  onStart?: () => void,
+  onEnd?: () => void
+): void {
+  if (!enabled || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    onEnd?.();
+    return;
+  }
+
+  const text = sanitizeForSpeech(rawText);
+  if (!text) {
+    onEnd?.();
+    return;
+  }
+
+  // Barge-in limpio: cancela cualquier locución en curso antes de empezar otra
+  window.speechSynthesis.cancel();
+
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = 'es-419';
+  utterance.rate = 1.02;
+  utterance.pitch = 1.0;
+
+  const voices = window.speechSynthesis.getVoices();
+  const preferredVoice =
+    voices.find((v) => v.lang.toLowerCase().startsWith('es-419')) ||
+    voices.find((v) => v.lang.toLowerCase().startsWith('es-mx')) ||
+    voices.find((v) => v.lang.toLowerCase().startsWith('es'));
+  if (preferredVoice) {
+    utterance.voice = preferredVoice;
+  }
+
+  utterance.onstart = () => onStart?.();
+  utterance.onend = () => onEnd?.();
+  utterance.onerror = () => onEnd?.();
+
+  window.speechSynthesis.speak(utterance);
+}
+
+export function startSpeechRecognition(callbacks: {
+  onInterim?: (text: string) => void;
+  onFinal: (text: string) => void;
+  onError?: (reason: string) => void;
+  onEnd?: () => void;
+}): () => void {
+  const Ctor =
+    typeof window !== 'undefined'
+      ? window.SpeechRecognition || window.webkitSpeechRecognition
+      : undefined;
+
+  if (!Ctor) {
+    callbacks.onError?.('Tu navegador no tiene dictado por voz nativo. Usa el teclado rápido.');
+    return () => {};
+  }
+
+  // Barge-in instantáneo: en cuanto el usuario activa escucha, callamos cualquier TTS en curso
+  stopSpeakingImmediately();
+
+  const recognition = new Ctor();
+  recognition.lang = 'es-419';
+  recognition.interimResults = true;
+  recognition.continuous = false;
+
+  let finished = false;
+  let lastTranscript = '';
+
+  recognition.onresult = (event) => {
+    let interim = '';
+    let finalText = '';
+
+    for (let i = 0; i < event.results.length; i++) {
+      const res = event.results[i];
+      const part = res[0]?.transcript || '';
+      if (res.isFinal) {
+        finalText += `${part} `;
+      } else {
+        interim += part;
+      }
+    }
+
+    const combined = (finalText || interim).trim();
+    if (combined) {
+      lastTranscript = combined;
+      stopSpeakingImmediately();
+    }
+
+    if (finalText.trim()) {
+      finished = true;
+      callbacks.onFinal(finalText.trim());
+    } else if (interim.trim()) {
+      callbacks.onInterim?.(interim.trim());
+    }
+  };
+
+  recognition.onerror = (ev) => {
+    if (!finished) {
+      callbacks.onError?.(ev.error || 'No pude escucharte bien.');
+    }
+  };
+
+  recognition.onend = () => {
+    if (!finished && lastTranscript.trim()) {
+      finished = true;
+      callbacks.onFinal(lastTranscript.trim());
+    }
+    callbacks.onEnd?.();
+  };
+
+  recognition.start();
+
+  return () => {
+    try {
+      recognition.abort();
+    } catch {
+      // Ignorar si ya cerró
+    }
+  };
+}
+
+export interface ChatTurnResult {
+  replyText: string;
+  toolsExecuted: string[];
+  interactionId?: string;
+}
+
+export async function runGeminiFlashTurn(params: {
+  userText: string;
+  systemPrompt: string;
+  toolCallbacks: ToolExecutionCallbacks;
+  previousInteractionId?: string;
+  sessionApiKey?: string;
+  hasBackend?: boolean;
+}): Promise<ChatTurnResult> {
+  const {
+    userText,
+    systemPrompt,
+    toolCallbacks,
+    previousInteractionId,
+    sessionApiKey,
+    hasBackend,
+  } = params;
+
+  const executed: string[] = [];
+
+  if (hasBackend) {
+    let currentInput: unknown = userText;
+    let prevId = previousInteractionId;
+
+    for (let round = 0; round < 3; round++) {
+      const resp = await fetch('/api/ai/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          input: currentInput,
+          systemInstruction: systemPrompt,
+          previousInteractionId: prevId,
+          tools: INTERACTIONS_FUNCTION_TOOLS,
+        }),
+      });
+
+      if (!resp.ok) {
+        const err = await resp.text();
+        throw new Error(`Error del servidor Gemini Flash: ${err}`);
+      }
+
+      const data = (await resp.json()) as {
+        id?: string;
+        output_text?: string;
+        function_calls?: Array<{
+          id: string;
+          name: string;
+          arguments: Record<string, unknown>;
+        }>;
+      };
+
+      prevId = data.id || prevId;
+      const calls = data.function_calls || [];
+
+      if (calls.length === 0) {
+        return {
+          replyText: sanitizeForSpeech(
+            data.output_text || 'Listo, aquí sigo contigo.'
+          ),
+          toolsExecuted: executed,
+          interactionId: prevId,
+        };
+      }
+
+      const results = [];
+      for (const call of calls) {
+        const toolResult = await executeToolCall(
+          call.name,
+          call.arguments,
+          toolCallbacks
+        );
+        executed.push(call.name);
+        results.push({
+          type: 'function_result',
+          call_id: call.id,
+          name: call.name,
+          result: JSON.stringify(toolResult),
+        });
+      }
+      currentInput = results;
+    }
+  }
+
+  if (sessionApiKey?.trim()) {
+    const ai = new GoogleGenAI({ apiKey: sessionApiKey.trim() });
+    let currentInput: string | Array<Record<string, unknown>> = userText;
+    let prevId: string | undefined = previousInteractionId;
+
+    interface InteractionStepLike {
+      type: string;
+      id?: string;
+      name?: string;
+      arguments?: Record<string, unknown>;
+    }
+    interface InteractionResultLike {
+      id?: string;
+      output_text?: string;
+      steps?: InteractionStepLike[];
+    }
+
+    for (let round = 0; round < 3; round++) {
+      const interaction = (await ai.interactions.create({
+        model: 'gemini-3.8-flash',
+        system_instruction: systemPrompt,
+        tools: INTERACTIONS_FUNCTION_TOOLS,
+        previous_interaction_id: prevId,
+        input: currentInput as never,
+      })) as unknown as InteractionResultLike;
+
+      prevId = interaction.id || prevId;
+      const steps = interaction.steps || [];
+      const calls = steps.filter(
+        (s): s is InteractionStepLike & { id: string; name: string } =>
+          s.type === 'function_call' && Boolean(s.id) && Boolean(s.name)
+      );
+
+      if (calls.length === 0) {
+        return {
+          replyText: sanitizeForSpeech(
+            interaction.output_text || 'Listo, ya quedó actualizado.'
+          ),
+          toolsExecuted: executed,
+          interactionId: prevId,
+        };
+      }
+
+      const results: Array<Record<string, unknown>> = [];
+      for (const call of calls) {
+        const toolResult = await executeToolCall(
+          call.name,
+          call.arguments,
+          toolCallbacks
+        );
+        executed.push(call.name);
+        results.push({
+          type: 'function_result',
+          call_id: call.id,
+          name: call.name,
+          result: JSON.stringify(toolResult),
+        });
+      }
+      currentInput = results;
+    }
+  }
+
+  throw new Error('No hay conexión configurada para Gemini Flash.');
+}
+
+export async function runLocalCompanionTurn(params: {
+  userText: string;
+  state: AppState;
+  activeBlock: ScheduleBlock | null;
+  nextBlock: ScheduleBlock | null;
+  toolCallbacks: ToolExecutionCallbacks;
+  now?: Date;
+}): Promise<ChatTurnResult> {
+  const {
+    userText,
+    state,
+    activeBlock,
+    nextBlock,
+    toolCallbacks,
+    now = new Date(),
+  } = params;
+
+  const text = userText.trim();
+  const lower = text.toLowerCase();
+  const executed: string[] = [];
+
+  // 1. Interrupción / Imprevisto
+  if (
+    /\b(imprevisto|interrupci[oó]n|emergencia|llamaron|lleg[oó] alguien|pausa por|me interrumpieron|se cruz[oó])\b/i.test(
+      lower
+    )
+  ) {
+    const res = await executeToolCall(
+      'iniciar_interrupcion',
+      { motivo: text },
+      toolCallbacks
+    );
+    executed.push('iniciar_interrupcion');
+    return {
+      replyText: sanitizeForSpeech(
+        String(
+          res.summary ||
+            'Tranquilo, ya pausé tu tarea actual sin contar atrasos. Avísame cuando quieras retomar.'
+        )
+      ),
+      toolsExecuted: executed,
+    };
+  }
+
+  // 2. Parálisis / Cuesta arrancar / Dividir en paso más pequeño
+  if (
+    /\b(me cuesta|no puedo empezar|trabado|bloqueado|par[aá]lisis|no s[eé] por d[oó]nde|div[ií]dela|m[aá]s peque[nñ]o|paso chico|muy grande)\b/i.test(
+      lower
+    )
+  ) {
+    const res = await executeToolCall('dividir_tarea', {}, toolCallbacks);
+    executed.push('dividir_tarea');
+    const step = String(res.microStep || 'abre lo mínimo necesario');
+    return {
+      replyText: sanitizeForSpeech(
+        `Partamos sin presión. Solo haz esto ahora: ${step}. Yo te acompaño aquí.`
+      ),
+      toolsExecuted: executed,
+    };
+  }
+
+  // 3. Reordenar el día / Cambio de energía / Atraso sin culpa
+  if (
+    /\b(reordena|reorganiza|me atras[eé]|perd[ií] el hilo|no alcanc[eé]|bater[ií]a baja|sin energ[ií]a|cansado|cansada|foco alto|mucha energ[ií]a|cambia el orden)\b/i.test(
+      lower
+    )
+  ) {
+    let nivel: string | undefined;
+    if (/\b(bater[ií]a baja|sin energ[ií]a|cansad[oa]|agotad[oa])\b/i.test(lower)) {
+      nivel = 'BATERIA_BAJA';
+    } else if (/\b(foco alto|con energ[ií]a|con todo)\b/i.test(lower)) {
+      nivel = 'FOCO_ALTO';
+    }
+    const res = await executeToolCall(
+      'reordenar_dia',
+      nivel ? { nivel_energia: nivel, motivo: text } : { motivo: text },
+      toolCallbacks
+    );
+    executed.push('reordenar_dia');
+    return {
+      replyText: sanitizeForSpeech(
+        `No pasa nada, ya ajusté tu carril en silencio. ${String(res.summary || '')}`
+      ),
+      toolsExecuted: executed,
+    };
+  }
+
+  // 4. Consultar agenda / calendario / qué hora es / qué sigue
+  if (
+    /\b(calendario|agenda|citas|reuni[oó]n|qu[eé] sigue|qu[eé] toca|cu[aá]nto falta|qu[eé] hora)\b/i.test(
+      lower
+    )
+  ) {
+    if (/\b(calendario|agenda|citas|reuni[oó]n)\b/i.test(lower)) {
+      const calRes = await executeToolCall(
+        'consultar_calendario',
+        { forzar_sync: true },
+        toolCallbacks
+      );
+      executed.push('consultar_calendario');
+      return {
+        replyText: sanitizeForSpeech(
+          `Son ${formatNaturalTime(now)}. ${String(calRes.summary || '')}`
+        ),
+        toolsExecuted: executed,
+      };
+    }
+
+    const minsLeft = Math.max(0, Math.ceil(state.transition.remainingSec / 60));
+    if (activeBlock) {
+      const nextPart = nextBlock
+        ? ` Después viene ${nextBlock.title} a las ${formatTimeShort(nextBlock.startIso)}.`
+        : ' No tienes más bloques cargados después.';
+      return {
+        replyText: sanitizeForSpeech(
+          `Son ${formatNaturalTime(now)}. Estás con ${activeBlock.title} y te quedan unos ${minsLeft} minutos.${nextPart}`
+        ),
+        toolsExecuted: executed,
+      };
+    }
+  }
+
+  // 5. Agregar / Brain dump por defecto si expresa un pendiente o idea
+  if (
+    /\b(anota|agrega|recuerda|tengo que|debo|hay que|necesito|pendiente|ma[nñ]ana|comprar|llamar|pagar|enviar|mandar|hacer|revisar|escribir)\b/i.test(
+      lower
+    ) ||
+    text.split(',').length >= 2 ||
+    text.includes(' y ')
+  ) {
+    const res = await executeToolCall(
+      'agregar_tarea',
+      { texto: text },
+      toolCallbacks
+    );
+    executed.push('agregar_tarea');
+    return {
+      replyText: sanitizeForSpeech(
+        String(
+          res.summary ||
+            'Anotado en tu bandeja sin interrumpir lo que estás haciendo.'
+        )
+      ),
+      toolsExecuted: executed,
+    };
+  }
+
+  // Respuesta empática breve por defecto
+  if (activeBlock) {
+    return {
+      replyText: sanitizeForSpeech(
+        `Aquí estoy contigo. Si quieres seguimos con ${activeBlock.title}, o dime qué se cruzó y lo reordenamos.`
+      ),
+      toolsExecuted: executed,
+    };
+  }
+
+  return {
+    replyText: sanitizeForSpeech(
+      'Aquí estoy contigo. Cuéntame qué necesitas sacar de la cabeza o si quieres que ordenemos tu siguiente paso.'
+    ),
+    toolsExecuted: executed,
+  };
+}
