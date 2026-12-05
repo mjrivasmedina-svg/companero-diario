@@ -94,71 +94,82 @@ export function parseIcsToCalendarEvents(
   const results: CalendarEventRaw[] = [];
 
   for (const veventComp of vevents) {
-    const ev = new ICAL.Event(veventComp);
-    if (!ev.isRecurrenceException() && ev.uid) {
-      masterUids.add(ev.uid);
+    try {
+      const ev = new ICAL.Event(veventComp);
+      if (!ev.isRecurrenceException() && ev.uid) {
+        masterUids.add(ev.uid);
+      }
+    } catch {
+      // Ignorar VEVENT malformado
     }
   }
 
   let fallbackIdx = 0;
 
   for (const veventComp of vevents) {
-    const event = new ICAL.Event(veventComp);
-    const baseUid = event.uid || `ics_${fallbackIdx++}`;
+    try {
+      const event = new ICAL.Event(veventComp);
+      const baseUid = event.uid || `ics_${fallbackIdx++}`;
 
-    // Las excepciones con RECURRENCE-ID ya se procesan vía masterEvent.getOccurrenceDetails()
-    if (event.isRecurrenceException() && masterUids.has(baseUid)) {
-      continue;
-    }
-
-    if (event.isRecurring()) {
-      const iterator = event.iterator();
-      let safetyCount = 0;
-      let next: ICAL.Time | null;
-
-      while ((next = iterator.next()) !== null && safetyCount < 1500) {
-        safetyCount++;
-        const nextStartMs = next.toJSDate().getTime();
-        if (nextStartMs > timeMaxMs) {
-          break;
-        }
-
-        const details = event.getOccurrenceDetails(next);
-        const occStart = details.startDate;
-        const occEnd = details.endDate;
-        const occStartMs = occStart.toJSDate().getTime();
-        const occEndMs = occEnd.toJSDate().getTime();
-
-        if (occEndMs > timeMinMs && occStartMs <= timeMaxMs) {
-          const itemEvent = details.item || event;
-          const occId = `${baseUid}_${occStart.toICALString()}`;
-          const mapped = buildCalendarEventRaw({
-            id: occId,
-            comp: itemEvent.component,
-            event: itemEvent,
-            start: occStart,
-            end: occEnd,
-          });
-          if (mapped) results.push(mapped);
-        }
+      // Las excepciones con RECURRENCE-ID ya se procesan vía masterEvent.getOccurrenceDetails()
+      if (event.isRecurrenceException() && masterUids.has(baseUid)) {
+        continue;
       }
+
+      if (event.isRecurring()) {
+        const iterator = event.iterator();
+        let safetyCount = 0;
+        let next: ICAL.Time | null | undefined;
+
+        while ((next = iterator.next()) && safetyCount < 15000) {
+          safetyCount++;
+          const nextStartMs = next.toJSDate().getTime();
+          if (nextStartMs > timeMaxMs) {
+            break;
+          }
+
+          const details = event.getOccurrenceDetails(next);
+          const occStart = details?.startDate;
+          if (!occStart) continue;
+          const occEnd = details?.endDate || occStart;
+          const occStartMs = occStart.toJSDate().getTime();
+          const occEndMs = Math.max(occStartMs + 60_000, occEnd.toJSDate().getTime());
+
+          if (occEndMs > timeMinMs && occStartMs <= timeMaxMs) {
+            const itemEvent = details.item || event;
+            const occId = `${baseUid}_${occStart.toICALString()}`;
+            const mapped = buildCalendarEventRaw({
+              id: occId,
+              comp: itemEvent.component,
+              event: itemEvent,
+              start: occStart,
+              end: occEnd,
+            });
+            if (mapped) results.push(mapped);
+          }
+        }
+        continue;
+      }
+
+      const start = event.startDate;
+      if (!start) continue;
+      const end = event.endDate || start;
+      const startMs = start.toJSDate().getTime();
+      const endMs = Math.max(startMs + 60_000, end.toJSDate().getTime());
+
+      if (endMs > timeMinMs && startMs <= timeMaxMs) {
+        const mapped = buildCalendarEventRaw({
+          id: baseUid,
+          comp: veventComp,
+          event,
+          start,
+          end,
+        });
+        if (mapped) results.push(mapped);
+      }
+    } catch {
+      // Un VEVENT atípico o incompleto del historial nunca debe frenar el calendario
       continue;
-    }
-
-    const start = event.startDate;
-    const end = event.endDate || start;
-    const startMs = start.toJSDate().getTime();
-    const endMs = Math.max(startMs + 60_000, end.toJSDate().getTime());
-
-    if (endMs > timeMinMs && startMs <= timeMaxMs) {
-      const mapped = buildCalendarEventRaw({
-        id: baseUid,
-        comp: veventComp,
-        event,
-        start,
-        end,
-      });
-      if (mapped) results.push(mapped);
     }
   }
 

@@ -106,4 +106,36 @@ describe('Parser iCal (.ics) para Google Calendar', () => {
     expect(translated.prepBlocks[0].durationMin).toBe(PREP_BLOCK_MINUTES);
     expect(translated.prepBlocks[0].pocketChecklist).toEqual(POCKET_CHECKLIST);
   });
+
+  it('maneja sin fallar RRULE finitas pasadas (iterador undefined) y eventos incompletos sin DTSTART', () => {
+    const icsWithFinishedRrule = `BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:past-finite-rrule
+DTSTART:20250101T100000Z
+DTEND:20250101T110000Z
+RRULE:FREQ=DAILY;COUNT=2
+SUMMARY:Serie antigua ya terminada
+END:VEVENT
+BEGIN:VEVENT
+UID:broken-no-dtstart
+SUMMARY:Evento antiguo sin fecha
+END:VEVENT
+BEGIN:VEVENT
+UID:current-valid
+DTSTART:20261204T150000Z
+DTEND:20261204T160000Z
+SUMMARY:Evento vigente hoy
+END:VEVENT
+END:VCALENDAR`;
+
+    const events = parseIcsToCalendarEvents(
+      icsWithFinishedRrule,
+      '2026-12-04T00:00:00Z',
+      '2026-12-05T23:59:59Z'
+    );
+
+    expect(events).toHaveLength(1);
+    expect(events[0].summary).toBe('Evento vigente hoy');
+  });
 });
