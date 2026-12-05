@@ -35,6 +35,12 @@ import {
 } from '../services/googleCalendarApi.ts';
 import { speakWithBargeIn } from '../services/voiceEngine.ts';
 import {
+  FocusMusicState,
+  FocusSoundStyle,
+  buildExternalMusicAction,
+  focusAudioEngine,
+} from '../services/focusAudioEngine.ts';
+import {
   clearPersistedState,
   createInitialAppState,
   loadPersistedState,
@@ -118,11 +124,17 @@ export function useCompaneroStore() {
   const [calendarSyncing, setCalendarSyncing] = useState<boolean>(false);
   const [calendarError, setCalendarError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [musicState, setMusicState] = useState<FocusMusicState>(() =>
+    focusAudioEngine.getState()
+  );
 
   const googleAccessTokenRef = useRef<string | null>(null);
   const backendHasCalendarIcsRef = useRef<boolean>(false);
+  const geoCoordsRef = useRef<{ lat: number; lon: number; ts: number } | null>(null);
   const stateRef = useRef<AppState>(state);
   stateRef.current = state;
+
+  useEffect(() => focusAudioEngine.subscribe(setMusicState), []);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -863,8 +875,175 @@ export function useCompaneroStore() {
             : 'No tienes eventos fijos bloqueando hoy.';
         return { summary };
       },
+      queryWeather: async (opts) => {
+        const ciudad = opts?.ciudad?.trim();
+        const dia = opts?.dia === 'MANANA' ? 'MANANA' : 'HOY';
+        const params = new URLSearchParams();
+
+        if (ciudad) {
+          params.set('city', ciudad);
+        } else {
+          const cached = geoCoordsRef.current;
+          let coords: { lat: number; lon: number } | null =
+            cached && Date.now() - cached.ts < 15 * 60 * 1000
+              ? { lat: cached.lat, lon: cached.lon }
+              : null;
+
+          if (!coords && typeof navigator !== 'undefined' && 'geolocation' in navigator) {
+            coords = await new Promise<{ lat: number; lon: number } | null>((resolve) => {
+              let settled = false;
+              const finish = (val: { lat: number; lon: number } | null) => {
+                if (settled) return;
+                settled = true;
+                resolve(val);
+              };
+              const timer = window.setTimeout(() => finish(null), 2300);
+              try {
+                navigator.geolocation.getCurrentPosition(
+                  (pos) => {
+                    window.clearTimeout(timer);
+                    const nextCoords = {
+                      lat: pos.coords.latitude,
+                      lon: pos.coords.longitude,
+                    };
+                    geoCoordsRef.current = { ...nextCoords, ts: Date.now() };
+                    finish(nextCoords);
+                  },
+                  () => {
+                    window.clearTimeout(timer);
+                    finish(null);
+                  },
+                  { enableHighAccuracy: false, timeout: 2100, maximumAge: 600000 }
+                );
+              } catch {
+                window.clearTimeout(timer);
+                finish(null);
+              }
+            });
+          }
+
+          if (coords) {
+            params.set('lat', String(coords.lat));
+            params.set('lon', String(coords.lon));
+          }
+        }
+
+        try {
+          const qs = params.toString();
+          const resp = await fetch(`/api/weather${qs ? `?${qs}` : ''}`);
+          if (!resp.ok) {
+            const errData = (await resp.json().catch(() => null)) as {
+              error?: string;
+            } | null;
+            return {
+              summary:
+                errData?.error ||
+                'No pude consultar el pronóstico del tiempo en este momento.',
+            };
+          }
+          const data = (await resp.json()) as {
+            spokenSummaryToday?: string;
+            spokenSummaryTomorrow?: string;
+          };
+          const summary =
+            dia === 'MANANA'
+              ? data.spokenSummaryTomorrow || data.spokenSummaryToday
+              : data.spokenSummaryToday;
+          return {
+            summary: summary || 'No pude leer el pronóstico del tiempo.',
+          };
+        } catch {
+          return {
+            summary:
+              'No tengo conexión para revisar el clima ahora mismo.',
+          };
+        }
+      },
+      controlMusic: (opts) => {
+        if (opts.accion === 'DETENER') {
+          focusAudioEngine.stop();
+          return { summary: 'Listo, ya detuve la música.' };
+        }
+        if (opts.accion === 'PAUSAR') {
+          focusAudioEngine.pause();
+          return { summary: 'Música pausada. Avísame cuando quieras seguir.' };
+        }
+
+        if (opts.estilo === 'archivo_local') {
+          return {
+            summary:
+              'Toca el botón de abajo para elegir canciones o audios guardados en tu teléfono.',
+            actionCard: {
+              primaryLabel: 'Abrir Spotify',
+              primaryUrl: 'https://open.spotify.com/',
+              allowLocalMusicPicker: true,
+            },
+          };
+        }
+
+        if (opts.estilo === 'app_externa' || opts.plataforma) {
+          const actionCard = buildExternalMusicAction(opts.plataforma, opts.consulta);
+          const appName =
+            opts.plataforma === 'youtube_music'
+              ? 'YouTube Music'
+              : opts.plataforma === 'youtube'
+                ? 'YouTube'
+                : 'Spotify';
+          const queryPart = opts.consulta ? ` para buscar ${opts.consulta}` : '';
+          return {
+            summary: `Por seguridad del navegador no puedo abrir ${appName} solo, pero te dejé el acceso directo de un toque aquí abajo${queryPart}.`,
+            actionCard,
+          };
+        }
+
+        const synthStyle: Exclude<FocusSoundStyle, 'archivo_local'> =
+          opts.estilo === 'ruido_cafe' ||
+          opts.estilo === 'lluvia' ||
+          opts.estilo === 'ruido_rosa' ||
+          opts.estilo === 'lofi'
+            ? opts.estilo
+            : 'lofi';
+
+        const started = focusAudioEngine.startSoundscape(
+          synthStyle,
+          opts.duracion_min
+        );
+        if (!started.ok) {
+          return {
+            summary:
+              started.error ||
+              'No pude iniciar el audio directo aquí, pero puedes abrir Spotify o elegir un archivo abajo.',
+            actionCard: buildExternalMusicAction(opts.plataforma, opts.consulta),
+          };
+        }
+
+        const durationNote = opts.duracion_min
+          ? ` con temporizador de ${Math.round(opts.duracion_min)} minutos`
+          : '';
+        return {
+          summary: `Puse ${started.label} integrado para acompañarte${durationNote}.`,
+          actionCard: opts.estilo
+            ? undefined
+            : buildExternalMusicAction(undefined, opts.consulta),
+        };
+      },
     }),
     [handleBreakDownStep, handleStartInterruption, syncCalendar]
+  );
+
+  const stopMusic = useCallback(() => {
+    focusAudioEngine.stop();
+  }, []);
+
+  const togglePauseMusic = useCallback(() => {
+    focusAudioEngine.togglePause();
+  }, []);
+
+  const loadLocalMusicFiles = useCallback(
+    async (files: FileList, durationMinutes?: number) => {
+      return focusAudioEngine.loadLocalFiles(files, durationMinutes);
+    },
+    []
   );
 
   return {
@@ -880,8 +1059,12 @@ export function useCompaneroStore() {
     calendarSyncing,
     calendarError,
     toastMessage,
+    musicState,
     voiceSystemPrompt,
     toolCallbacks,
+    stopMusic,
+    togglePauseMusic,
+    loadLocalMusicFiles,
     chooseEnergyLevel,
     submitBrainDump,
     includeHiddenTrayInToday,

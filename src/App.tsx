@@ -1,5 +1,13 @@
 import { useState } from 'react';
-import { Calendar, Settings, StickyNote } from 'lucide-react';
+import {
+  Calendar,
+  Music,
+  Pause,
+  Play,
+  Settings,
+  Square,
+  StickyNote,
+} from 'lucide-react';
 import { BottomActionDock } from './components/BottomActionDock.tsx';
 import { BrainDumpSheet } from './components/BrainDumpSheet.tsx';
 import { EnergyCheckIn } from './components/EnergyCheckIn.tsx';
@@ -15,7 +23,14 @@ export function App() {
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
-  const { state, activeBlock, nextBlock } = store;
+  const { state, activeBlock, nextBlock, musicState } = store;
+
+  const musicRemainingLabel =
+    musicState.remainingSeconds !== null && musicState.remainingSeconds > 0
+      ? ` · ${Math.floor(musicState.remainingSeconds / 60)}:${String(
+          musicState.remainingSeconds % 60
+        ).padStart(2, '0')}`
+      : '';
 
   const hiddenTrayTasks = state.tasks.filter((t) => t.estado === 'BANDEJA');
   const tomorrowTasks = state.tasks.filter(
@@ -89,6 +104,42 @@ export function App() {
         </div>
       ) : null}
 
+      {musicState.active ? (
+        <div className="music-strip" role="region" aria-label="Música de enfoque activa">
+          <div className="music-strip-meta">
+            <Music size={15} style={{ flexShrink: 0 }} />
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {musicState.trackLabel}
+              {musicRemainingLabel}
+            </span>
+          </div>
+          <div className="music-strip-controls">
+            <button
+              type="button"
+              className="music-mini-btn"
+              onClick={store.togglePauseMusic}
+              aria-label={
+                musicState.status === 'playing' ? 'Pausar música' : 'Reanudar música'
+              }
+              title={
+                musicState.status === 'playing' ? 'Pausar música' : 'Reanudar música'
+              }
+            >
+              {musicState.status === 'playing' ? <Pause size={14} /> : <Play size={14} />}
+            </button>
+            <button
+              type="button"
+              className="music-mini-btn"
+              onClick={store.stopMusic}
+              aria-label="Detener música"
+              title="Detener música"
+            >
+              <Square size={13} />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       <main className="main-lane">
         {!state.energyLevel ? (
           <EnergyCheckIn onSelect={store.chooseEnergyLevel} />
@@ -152,6 +203,7 @@ export function App() {
         backendHasDirectLive={store.backendHasDirectLive}
         toolCallbacks={store.toolCallbacks}
         onAppendMessage={store.appendVoiceMessage}
+        onLoadLocalMusicFiles={store.loadLocalMusicFiles}
         onClose={() => setVoiceOpen(false)}
       />
 

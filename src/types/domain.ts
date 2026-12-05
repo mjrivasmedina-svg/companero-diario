@@ -122,12 +122,21 @@ export interface AdaptiveMemory {
 
 export type VoiceEngineMode = 'gemini-live' | 'gemini-flash' | 'local';
 
+export interface VoiceActionCard {
+  primaryLabel: string;
+  primaryUrl?: string;
+  secondaryLabel?: string;
+  secondaryUrl?: string;
+  allowLocalMusicPicker?: boolean;
+}
+
 export interface VoiceMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
   text: string;
   createdAt: string;
   toolActions?: string[];
+  actionCard?: VoiceActionCard;
 }
 
 export interface AppSettings {

@@ -5,7 +5,7 @@ import {
   ToolExecutionCallbacks,
   executeToolCall,
 } from '../ai/tools.ts';
-import { AppState, ScheduleBlock } from '../types/domain.ts';
+import { AppState, ScheduleBlock, VoiceActionCard } from '../types/domain.ts';
 import { formatNaturalTime, formatTimeShort } from '../utils/time.ts';
 
 interface SpeechRecognitionAlternativeLike {
@@ -180,6 +180,7 @@ export interface ChatTurnResult {
   replyText: string;
   toolsExecuted: string[];
   historyContents?: Content[];
+  actionCard?: VoiceActionCard;
 }
 
 export async function runGeminiFlashTurn(params: {
@@ -200,6 +201,7 @@ export async function runGeminiFlashTurn(params: {
   } = params;
 
   const executed: string[] = [];
+  let latestActionCard: VoiceActionCard | undefined;
   const contents: Content[] = [
     ...historyContents.slice(-10),
     { role: 'user', parts: [{ text: userText }] },
@@ -246,17 +248,23 @@ export async function runGeminiFlashTurn(params: {
           replyText: cleanReply,
           toolsExecuted: executed,
           historyContents: contents,
+          actionCard: latestActionCard,
         };
       }
 
       const functionResponseParts = [];
       for (const call of calls) {
         const toolResult = await executeToolCall(call.name, call.args, toolCallbacks);
+        const { actionCard, ...modelPayload } = toolResult as {
+          actionCard?: VoiceActionCard;
+          [key: string]: unknown;
+        };
+        if (actionCard) latestActionCard = actionCard;
         executed.push(call.name);
         functionResponseParts.push({
           functionResponse: {
             name: call.name,
-            response: toolResult,
+            response: modelPayload,
           },
         });
       }
@@ -299,6 +307,7 @@ export async function runGeminiFlashTurn(params: {
           replyText: cleanReply,
           toolsExecuted: executed,
           historyContents: contents,
+          actionCard: latestActionCard,
         };
       }
 
@@ -310,11 +319,16 @@ export async function runGeminiFlashTurn(params: {
           (call.args || {}) as Record<string, unknown>,
           toolCallbacks
         );
+        const { actionCard, ...modelPayload } = toolResult as {
+          actionCard?: VoiceActionCard;
+          [key: string]: unknown;
+        };
+        if (actionCard) latestActionCard = actionCard;
         if (name) executed.push(name);
         functionResponseParts.push({
           functionResponse: {
             name,
-            response: toolResult,
+            response: modelPayload,
           },
         });
       }
@@ -407,6 +421,126 @@ export async function runLocalCompanionTurn(params: {
     return {
       replyText: sanitizeForSpeech(
         `No pasa nada, ya ajusté tu carril en silencio. ${String(res.summary || '')}`
+      ),
+      toolsExecuted: executed,
+    };
+  }
+
+  // 3.5. Música y sonidos de enfoque
+  const isMusicStop =
+    /\b(para|det[eé]n|apaga|silencia|pausa|quita)\b.*\b(m[uú]sica|sonido|ruido|audio|canci[oó]n|reproducci[oó]n)\b|\b(apagar|detener|pausar)\s+(?:la\s+)?m[uú]sica\b/i.test(
+      lower
+    );
+  const isMusicPlay =
+    /\b(m[uú]sica|canci[oó]n|canciones|playlist|spotify|youtube\s*music|youtube|ruido\s*caf[eé]|ruido\s*rosa|ruido\s*blanco|lo[\s-]?fi|lofi|sonido\s+de\s+lluvia|pon(?:er|me)?\s+(?:lluvia|m[uú]sica|ruido|audio)|mi\s+tel[eé]fono|archivos?\s+de\s+audio|m[uú]sica\s+(?:local|del\s+tel[eé]fono|de\s+mi\s+celular))\b/i.test(
+      lower
+    );
+
+  if (isMusicStop || isMusicPlay) {
+    let accion: 'REPRODUCIR' | 'PAUSAR' | 'DETENER' = 'REPRODUCIR';
+    if (isMusicStop) {
+      accion = /\bpaus/i.test(lower) ? 'PAUSAR' : 'DETENER';
+    }
+
+    let estilo:
+      | 'ruido_cafe'
+      | 'lluvia'
+      | 'ruido_rosa'
+      | 'lofi'
+      | 'archivo_local'
+      | 'app_externa'
+      | undefined;
+    let plataforma: 'spotify' | 'youtube_music' | 'youtube' | undefined;
+
+    if (/\byoutube\s*music\b/i.test(lower)) {
+      plataforma = 'youtube_music';
+      estilo = 'app_externa';
+    } else if (/\bspotify\b/i.test(lower)) {
+      plataforma = 'spotify';
+      estilo = 'app_externa';
+    } else if (/\byoutube\b/i.test(lower)) {
+      plataforma = 'youtube';
+      estilo = 'app_externa';
+    } else if (/\b(tel[eé]fono|celular|local|archivo|mp3|mis\s+canciones)\b/i.test(lower)) {
+      estilo = 'archivo_local';
+    } else if (/\b(ruido\s*caf[eé]|ruido\s*marr[oó]n|ruido\s*blanco)\b/i.test(lower)) {
+      estilo = 'ruido_cafe';
+    } else if (/\bruido\s*rosa\b/i.test(lower)) {
+      estilo = 'ruido_rosa';
+    } else if (/\blluvia\b/i.test(lower)) {
+      estilo = 'lluvia';
+    } else if (/\b(lo[\s-]?fi|lofi)\b/i.test(lower)) {
+      estilo = 'lofi';
+    }
+
+    const minMatch = lower.match(/(\d+)\s*(?:min(?:uto)?s?|m)\b/i);
+    const hrMatch = lower.match(/(\d+)\s*hora/i);
+    const duracion_min = minMatch
+      ? Number(minMatch[1])
+      : hrMatch
+        ? Number(hrMatch[1]) * 60
+        : undefined;
+
+    const queryMatch = text.match(
+      /(?:de|pon(?:er|me)?|reproduce|busca|escuchar)\s+(?:m[uú]sica\s+de\s+)?(.+)/i
+    );
+    const cleanedQuery = queryMatch?.[1]
+      ?.replace(/\b(en\s+spotify|en\s+youtube(?:\s+music)?|por\s+\d+\s*(?:min(?:uto)?s?|horas?))\b/gi, '')
+      .trim();
+
+    const res = await executeToolCall(
+      'reproducir_musica',
+      {
+        accion,
+        estilo,
+        plataforma,
+        consulta: estilo === 'app_externa' ? cleanedQuery : undefined,
+        duracion_min,
+      },
+      toolCallbacks
+    );
+    executed.push('reproducir_musica');
+    return {
+      replyText: sanitizeForSpeech(
+        String(res.summary || 'Listo con la música de enfoque.')
+      ),
+      toolsExecuted: executed,
+      actionCard: res.actionCard as VoiceActionCard | undefined,
+    };
+  }
+
+  // 3.6. Pronóstico del tiempo / clima
+  const isTimeIdiomatic =
+    /\b(cu[aá]nto tiempo|poco tiempo|sin tiempo|no tengo tiempo|a tiempo|m[aá]s tiempo|menos tiempo)\b/i.test(
+      lower
+    );
+  const isWeatherQuery =
+    !isTimeIdiomatic &&
+    /\b(clima|pron[oó]stico|temperatura|llover[aá]?|llueve|paraguas|grados|hace fr[ií]o|hace calor|va a hacer fr[ií]o|va a hacer calor|el tiempo|qu[eé] tiempo\s+(?:har[aá]|va a hacer|hace)|tiempo\s+(?:hoy|ma[nñ]ana|en\b)|lluvia)\b/i.test(
+      lower
+    );
+
+  if (isWeatherQuery) {
+    const dia = /\bma[nñ]ana\b/i.test(lower) ? 'MANANA' : 'HOY';
+    const cityMatch = text.match(
+      /\ben\s+([A-ZÁÉÍÓÚÑa-záéíóúñ]+(?:\s+[A-ZÁÉÍÓÚÑa-záéíóúñ]+){0,2}?)(?=\s+(?:hoy|ma[nñ]ana)\b|[?.!]|$)/i
+    );
+    const candidateCity = cityMatch?.[1]?.trim();
+    const ignoredCities = new Set(['casa', 'mi casa', 'el trabajo', 'la oficina', 'mi zona']);
+    const ciudad =
+      candidateCity && !ignoredCities.has(candidateCity.toLowerCase())
+        ? candidateCity
+        : undefined;
+
+    const res = await executeToolCall(
+      'consultar_clima',
+      { dia, ciudad },
+      toolCallbacks
+    );
+    executed.push('consultar_clima');
+    return {
+      replyText: sanitizeForSpeech(
+        String(res.summary || 'No pude consultar el pronóstico en este momento.')
       ),
       toolsExecuted: executed,
     };

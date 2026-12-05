@@ -1,5 +1,10 @@
 import { Behavior, FunctionDeclaration, Type } from '@google/genai';
-import { EnergyLevel, MentalLoad, TaskCategory } from '../types/domain.ts';
+import {
+  EnergyLevel,
+  MentalLoad,
+  TaskCategory,
+  VoiceActionCard,
+} from '../types/domain.ts';
 
 export const LIVE_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
   {
@@ -98,6 +103,61 @@ export const LIVE_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
       },
     },
   },
+  {
+    name: 'consultar_clima',
+    description:
+      'Consulta el pronóstico real del tiempo para hoy o mañana usando la ubicación del usuario o una ciudad indicada.',
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        ciudad: {
+          type: Type.STRING,
+          description:
+            'Opcional: ciudad o comuna si el usuario mencionó una distinta a su ubicación actual.',
+        },
+        dia: {
+          type: Type.STRING,
+          description: 'HOY o MANANA (por defecto HOY).',
+        },
+      },
+    },
+  },
+  {
+    name: 'reproducir_musica',
+    description:
+      'Reproduce, pausa o detiene sonido de enfoque integrado (ruido_cafe, lluvia, ruido_rosa, lofi) con temporizador opcional, o entrega accesos directos de 1 toque para Spotify, YouTube Music o archivos locales del teléfono.',
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        accion: {
+          type: Type.STRING,
+          description: 'REPRODUCIR, PAUSAR o DETENER (por defecto REPRODUCIR).',
+        },
+        estilo: {
+          type: Type.STRING,
+          description:
+            'ruido_cafe, lluvia, ruido_rosa, lofi, archivo_local o app_externa.',
+        },
+        plataforma: {
+          type: Type.STRING,
+          description:
+            'Opcional: spotify, youtube_music o youtube si pidió abrir una aplicación externa.',
+        },
+        consulta: {
+          type: Type.STRING,
+          description:
+            'Opcional: canción, artista o lista solicitada para buscar en Spotify/YouTube Music.',
+        },
+        duracion_min: {
+          type: Type.INTEGER,
+          description:
+            'Opcional: minutos tras los cuales detener la reproducción automáticamente.',
+        },
+      },
+    },
+  },
 ];
 
 export const STANDARD_FUNCTION_DECLARATIONS: FunctionDeclaration[] =
@@ -136,6 +196,23 @@ export interface ToolExecutionCallbacks {
   triggerInterruption: (motivo?: string) => { summary: string };
   splitActiveTask: (nuevoMicroPaso?: string) => { microStep: string; summary: string };
   queryCalendar: (forzarSync?: boolean) => Promise<{ summary: string }>;
+  queryWeather?: (opts?: {
+    ciudad?: string;
+    dia?: 'HOY' | 'MANANA';
+  }) => Promise<{ summary: string }>;
+  controlMusic?: (opts: {
+    accion: 'REPRODUCIR' | 'PAUSAR' | 'DETENER';
+    estilo?:
+      | 'ruido_cafe'
+      | 'lluvia'
+      | 'ruido_rosa'
+      | 'lofi'
+      | 'archivo_local'
+      | 'app_externa';
+    plataforma?: 'spotify' | 'youtube_music' | 'youtube';
+    consulta?: string;
+    duracion_min?: number;
+  }) => { summary: string; actionCard?: VoiceActionCard };
 }
 
 export async function executeToolCall(
@@ -199,6 +276,67 @@ export async function executeToolCall(
 
     case 'consultar_calendario': {
       const res = await callbacks.queryCalendar(Boolean(safeArgs.forzar_sync));
+      return { ok: true, ...res };
+    }
+
+    case 'consultar_clima': {
+      if (!callbacks.queryWeather) {
+        return { ok: false, detalle: 'Consulta de clima no disponible.' };
+      }
+      const rawDia = String(safeArgs.dia || '').toUpperCase();
+      const dia: 'HOY' | 'MANANA' =
+        rawDia.includes('MANANA') || rawDia.includes('MAÑANA') ? 'MANANA' : 'HOY';
+      const ciudad = safeArgs.ciudad ? String(safeArgs.ciudad).trim() : undefined;
+      const res = await callbacks.queryWeather({ ciudad: ciudad || undefined, dia });
+      return { ok: true, ...res };
+    }
+
+    case 'reproducir_musica': {
+      if (!callbacks.controlMusic) {
+        return { ok: false, detalle: 'Control de música no disponible.' };
+      }
+      const rawAccion = String(safeArgs.accion || 'REPRODUCIR').toUpperCase();
+      const accion: 'REPRODUCIR' | 'PAUSAR' | 'DETENER' =
+        rawAccion === 'PAUSAR' || rawAccion === 'DETENER' ? rawAccion : 'REPRODUCIR';
+
+      const rawEstilo = String(safeArgs.estilo || '').toLowerCase();
+      const validStyles = new Set([
+        'ruido_cafe',
+        'lluvia',
+        'ruido_rosa',
+        'lofi',
+        'archivo_local',
+        'app_externa',
+      ]);
+      const estilo = validStyles.has(rawEstilo)
+        ? (rawEstilo as
+            | 'ruido_cafe'
+            | 'lluvia'
+            | 'ruido_rosa'
+            | 'lofi'
+            | 'archivo_local'
+            | 'app_externa')
+        : undefined;
+
+      const rawPlat = String(safeArgs.plataforma || '').toLowerCase();
+      const plataforma =
+        rawPlat === 'spotify' || rawPlat === 'youtube_music' || rawPlat === 'youtube'
+          ? (rawPlat as 'spotify' | 'youtube_music' | 'youtube')
+          : undefined;
+
+      const consulta = safeArgs.consulta ? String(safeArgs.consulta).trim() : undefined;
+      const duracion_min =
+        typeof safeArgs.duracion_min === 'number' && safeArgs.duracion_min > 0
+          ? safeArgs.duracion_min
+          : undefined;
+
+      const res = callbacks.controlMusic({
+        accion,
+        estilo,
+        plataforma,
+        consulta: consulta || undefined,
+        duracion_min,
+      });
       return { ok: true, ...res };
     }
 

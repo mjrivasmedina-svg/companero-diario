@@ -1,7 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Content } from '@google/genai';
-import { Mic, MicOff, Radio, Send, Volume2, VolumeX, X } from 'lucide-react';
+import {
+  ExternalLink,
+  Mic,
+  MicOff,
+  Music,
+  Radio,
+  Send,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
 import { ToolExecutionCallbacks } from '../ai/tools.ts';
+import { focusAudioEngine } from '../services/focusAudioEngine.ts';
 import { GeminiLiveVoiceSession } from '../services/geminiLiveClient.ts';
 import {
   isSpeechRecognitionSupported,
@@ -23,6 +34,9 @@ interface VoiceCompanionSheetProps {
   backendHasDirectLive: boolean;
   toolCallbacks: ToolExecutionCallbacks;
   onAppendMessage: (msg: Omit<VoiceMessage, 'id' | 'createdAt'>) => void;
+  onLoadLocalMusicFiles?: (
+    files: FileList
+  ) => Promise<{ ok: boolean; label: string; count: number; error?: string }>;
   onClose: () => void;
 }
 
@@ -36,6 +50,7 @@ export function VoiceCompanionSheet({
   backendHasDirectLive,
   toolCallbacks,
   onAppendMessage,
+  onLoadLocalMusicFiles,
   onClose,
 }: VoiceCompanionSheetProps) {
   const [statusLabel, setStatusLabel] = useState<string>('Listo para acompañarte');
@@ -48,6 +63,16 @@ export function VoiceCompanionSheet({
   const liveRef = useRef<GeminiLiveVoiceSession | null>(null);
   const stopRecRef = useRef<(() => void) | null>(null);
   const historyContentsRef = useRef<Content[]>([]);
+  const localMusicInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    focusAudioEngine.setDucked(open && (isListening || isSpeaking));
+    return () => {
+      if (!open) {
+        focusAudioEngine.setDucked(false);
+      }
+    };
+  }, [open, isListening, isSpeaking]);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -238,6 +263,7 @@ export function VoiceCompanionSheet({
         role: 'assistant',
         text: result.replyText,
         toolActions: result.toolsExecuted.length ? result.toolsExecuted : undefined,
+        actionCard: result.actionCard,
       });
 
       setStatusLabel('Listo para escucharte');
@@ -260,6 +286,7 @@ export function VoiceCompanionSheet({
         role: 'assistant',
         text: fallback.replyText,
         toolActions: fallback.toolsExecuted.length ? fallback.toolsExecuted : undefined,
+        actionCard: fallback.actionCard,
       });
       setStatusLabel('Modo local activo');
       speakWithBargeIn(
@@ -334,6 +361,42 @@ export function VoiceCompanionSheet({
           {state.voiceTranscript.map((m) => (
             <div key={m.id} className={`voice-bubble ${m.role}`}>
               <div>{m.text}</div>
+              {m.actionCard ? (
+                <div className="voice-action-card">
+                  {m.actionCard.allowLocalMusicPicker && onLoadLocalMusicFiles ? (
+                    <button
+                      type="button"
+                      className="btn-secondary voice-action-btn"
+                      onClick={() => localMusicInputRef.current?.click()}
+                    >
+                      <Music size={16} />
+                      Elegir audio del teléfono
+                    </button>
+                  ) : null}
+                  {m.actionCard.primaryUrl ? (
+                    <a
+                      href={m.actionCard.primaryUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn-primary voice-action-btn"
+                    >
+                      <ExternalLink size={16} />
+                      {m.actionCard.primaryLabel}
+                    </a>
+                  ) : null}
+                  {m.actionCard.secondaryUrl && m.actionCard.secondaryLabel ? (
+                    <a
+                      href={m.actionCard.secondaryUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn-secondary voice-action-btn"
+                    >
+                      <ExternalLink size={16} />
+                      {m.actionCard.secondaryLabel}
+                    </a>
+                  ) : null}
+                </div>
+              ) : null}
               {m.toolActions?.length ? (
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                   {m.toolActions.map((t) => (
@@ -345,6 +408,26 @@ export function VoiceCompanionSheet({
               ) : null}
             </div>
           ))}
+          <input
+            ref={localMusicInputRef}
+            type="file"
+            accept="audio/*"
+            multiple
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              const files = e.target.files;
+              if (!files || files.length === 0 || !onLoadLocalMusicFiles) return;
+              void onLoadLocalMusicFiles(files).then((res) => {
+                onAppendMessage({
+                  role: 'assistant',
+                  text: res.ok
+                    ? `Reproduciendo ${res.label} desde tu teléfono.`
+                    : res.error || 'No se pudo cargar ese audio.',
+                });
+              });
+              e.target.value = '';
+            }}
+          />
           {interimText ? (
             <div className="voice-bubble user" style={{ opacity: 0.72 }}>
               {interimText}

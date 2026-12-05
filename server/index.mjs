@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
 import { parseIcsToCalendarEvents } from '../src/engine/icsParser.ts';
+import { resolveWeatherForecast } from '../src/engine/weatherFormat.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = join(__dirname, '..');
@@ -131,6 +132,23 @@ const server = createServer(async (req, res) => {
         items: [],
         error: err instanceof Error ? err.message : 'Error leyendo el enlace iCal.',
       });
+    }
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/weather') {
+    try {
+      const city = url.searchParams.get('city') || undefined;
+      const latParam = url.searchParams.get('lat');
+      const lonParam = url.searchParams.get('lon');
+      const lat = latParam !== null && Number.isFinite(Number(latParam)) ? Number(latParam) : undefined;
+      const lon = lonParam !== null && Number.isFinite(Number(lonParam)) ? Number(lonParam) : undefined;
+      const payload = await resolveWeatherForecast({ city, lat, lon });
+      return sendJson(res, 200, payload);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'No pude consultar el pronóstico del tiempo.';
+      const status = message.includes('No pude encontrar el clima') ? 404 : 502;
+      return sendJson(res, status, { error: message });
     }
   }
 
