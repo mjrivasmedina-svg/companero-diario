@@ -157,7 +157,7 @@ select:focus-visible {
   flex-direction: column;
   justify-content: center;
   gap: 14px;
-  padding: 12px 0 144px;
+  padding: 12px 0 204px;
 }
 
 /* Tarjeta Única de Carril */
@@ -395,12 +395,13 @@ select:focus-visible {
   white-space: nowrap;
 }
 
-/* Dock inferior ergonómico a una mano */
+/* Dock inferior ergonómico a una mano (despeja el borde inferior en móvil) */
 .bottom-dock {
   position: fixed;
   left: 0;
   right: 0;
-  bottom: 0;
+  bottom: calc(66px + env(safe-area-inset-bottom, 0px));
+  padding: 0 12px;
   z-index: 20;
   display: flex;
   justify-content: center;
@@ -411,11 +412,12 @@ select:focus-visible {
   width: 100%;
   max-width: 480px;
   pointer-events: auto;
-  background: rgba(247, 244, 238, 0.92);
+  background: rgba(247, 244, 238, 0.94);
   backdrop-filter: blur(12px);
-  border-top: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow-dock);
-  padding: 12px 18px calc(14px + env(safe-area-inset-bottom, 0px));
+  border: 1px solid var(--border-subtle);
+  border-radius: 26px;
+  box-shadow: 0 12px 30px rgba(30, 36, 43, 0.14);
+  padding: 10px 12px;
   display: grid;
   grid-template-columns: 1fr auto;
   gap: 10px;
@@ -507,7 +509,7 @@ select:focus-visible {
   max-height: 88dvh;
   background: var(--bg-canvas);
   border-radius: 28px 28px 0 0;
-  padding: 18px 20px calc(22px + env(safe-area-inset-bottom, 0px));
+  padding: 18px 20px calc(80px + env(safe-area-inset-bottom, 0px));
   display: flex;
   flex-direction: column;
   gap: 14px;
