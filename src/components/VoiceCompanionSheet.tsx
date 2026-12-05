@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { Content } from '@google/genai';
 import { Mic, MicOff, Radio, Send, Volume2, VolumeX, X } from 'lucide-react';
 import { ToolExecutionCallbacks } from '../ai/tools.ts';
 import { GeminiLiveVoiceSession } from '../services/geminiLiveClient.ts';
@@ -19,6 +20,7 @@ interface VoiceCompanionSheetProps {
   nextBlock: ScheduleBlock | null;
   systemPrompt: string;
   backendHasGeminiKey: boolean;
+  backendHasDirectLive: boolean;
   toolCallbacks: ToolExecutionCallbacks;
   onAppendMessage: (msg: Omit<VoiceMessage, 'id' | 'createdAt'>) => void;
   onClose: () => void;
@@ -31,6 +33,7 @@ export function VoiceCompanionSheet({
   nextBlock,
   systemPrompt,
   backendHasGeminiKey,
+  backendHasDirectLive,
   toolCallbacks,
   onAppendMessage,
   onClose,
@@ -44,7 +47,7 @@ export function VoiceCompanionSheet({
 
   const liveRef = useRef<GeminiLiveVoiceSession | null>(null);
   const stopRecRef = useRef<(() => void) | null>(null);
-  const prevInteractionIdRef = useRef<string | undefined>(undefined);
+  const historyContentsRef = useRef<Content[]>([]);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -66,18 +69,42 @@ export function VoiceCompanionSheet({
 
   if (!open) return null;
 
+  const hasSessionKey = Boolean(state.settings.sessionGeminiApiKey.trim());
   const canUseGeminiLive =
     state.settings.voiceMode === 'gemini-live' &&
-    (backendHasGeminiKey || Boolean(state.settings.sessionGeminiApiKey.trim()));
+    (backendHasDirectLive || hasSessionKey);
 
   const canUseGeminiFlash =
-    state.settings.voiceMode === 'gemini-flash' &&
-    (backendHasGeminiKey || Boolean(state.settings.sessionGeminiApiKey.trim()));
+    (state.settings.voiceMode === 'gemini-flash' ||
+      (state.settings.voiceMode === 'gemini-live' && !canUseGeminiLive)) &&
+    (backendHasGeminiKey || hasSessionKey);
 
   const handleBargeInStop = () => {
     stopSpeakingImmediately();
     liveRef.current?.stopPlaybackQueue();
     setIsSpeaking(false);
+  };
+
+  const startStandardRecognition = (prefixStatus?: string) => {
+    setIsListening(true);
+    setInterimText('');
+    setStatusLabel(prefixStatus || 'Te escucho...');
+    stopRecRef.current = startSpeechRecognition({
+      onInterim: (txt) => setInterimText(txt),
+      onFinal: (finalText) => {
+        setIsListening(false);
+        setInterimText('');
+        void processUserTextTurn(finalText);
+      },
+      onError: (reason) => {
+        setIsListening(false);
+        setInterimText('');
+        setStatusLabel(reason);
+      },
+      onEnd: () => {
+        setIsListening(false);
+      },
+    });
   };
 
   const startLiveGeminiAudio = async () => {
@@ -100,7 +127,7 @@ export function VoiceCompanionSheet({
           method: 'POST',
         });
         if (!tokenResp.ok) {
-          throw new Error('No se pudo obtener token efímero de voz.');
+          throw new Error('Modo en vivo directo no disponible; usando dictado estándar');
         }
         const tokenData = (await tokenResp.json()) as { token: string };
         keyOrToken = tokenData.token;
@@ -157,15 +184,16 @@ export function VoiceCompanionSheet({
           },
         },
       });
-    } catch (err) {
+    } catch {
       liveRef.current?.disconnect();
       liveRef.current = null;
       setIsLiveConnected(false);
-      setStatusLabel(
-        err instanceof Error
-          ? `${err.message} (puedes usar dictado estándar)`
-          : 'No se pudo iniciar audio en vivo'
-      );
+      // Fallback inmediato para que el usuario pueda hablar sin quedarse bloqueado
+      if (isSpeechRecognitionSupported()) {
+        startStandardRecognition('Te escucho (voz con Gemini 3.8 Flash)...');
+      } else {
+        setStatusLabel('Usa el campo de texto de abajo');
+      }
     }
   };
 
@@ -184,16 +212,18 @@ export function VoiceCompanionSheet({
     setStatusLabel('Pensando contigo...');
     try {
       let result;
-      if (canUseGeminiFlash || (state.settings.voiceMode === 'gemini-live' && !isLiveConnected && (backendHasGeminiKey || state.settings.sessionGeminiApiKey.trim()))) {
+      if (canUseGeminiFlash) {
         result = await runGeminiFlashTurn({
           userText: clean,
           systemPrompt,
           toolCallbacks,
-          previousInteractionId: prevInteractionIdRef.current,
+          historyContents: historyContentsRef.current,
           sessionApiKey: state.settings.sessionGeminiApiKey,
           hasBackend: backendHasGeminiKey,
         });
-        prevInteractionIdRef.current = result.interactionId;
+        if (result.historyContents) {
+          historyContentsRef.current = result.historyContents;
+        }
       } else {
         result = await runLocalCompanionTurn({
           userText: clean,
@@ -260,25 +290,7 @@ export function VoiceCompanionSheet({
       return;
     }
 
-    setIsListening(true);
-    setInterimText('');
-    setStatusLabel('Te escucho...');
-    stopRecRef.current = startSpeechRecognition({
-      onInterim: (txt) => setInterimText(txt),
-      onFinal: (finalText) => {
-        setIsListening(false);
-        setInterimText('');
-        void processUserTextTurn(finalText);
-      },
-      onError: (reason) => {
-        setIsListening(false);
-        setInterimText('');
-        setStatusLabel(reason);
-      },
-      onEnd: () => {
-        setIsListening(false);
-      },
-    });
+    startStandardRecognition();
   };
 
   const modeBadge = canUseGeminiLive

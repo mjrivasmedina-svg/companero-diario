@@ -112,6 +112,7 @@ export function useCompaneroStore() {
   const [nowTick, setNowTick] = useState<Date>(() => new Date());
   const [backendAvailable, setBackendAvailable] = useState<boolean>(false);
   const [backendHasGeminiKey, setBackendHasGeminiKey] = useState<boolean>(false);
+  const [backendHasDirectLive, setBackendHasDirectLive] = useState<boolean>(false);
   const [backendHasCalendarIcs, setBackendHasCalendarIcs] = useState<boolean>(false);
   const [calendarSource, setCalendarSource] = useState<'ics' | 'oauth' | 'demo' | 'none'>('demo');
   const [calendarSyncing, setCalendarSyncing] = useState<boolean>(false);
@@ -239,27 +240,41 @@ export function useCompaneroStore() {
           data: {
             ok?: boolean;
             hasGeminiKey?: boolean;
+            hasDirectLiveSupport?: boolean;
             hasCalendarIcs?: boolean;
           } | null
         ) => {
           if (data?.ok) {
             setBackendAvailable(true);
             setBackendHasGeminiKey(Boolean(data.hasGeminiKey));
+            const hasDirectLive = Boolean(data.hasDirectLiveSupport);
+            setBackendHasDirectLive(hasDirectLive);
             const hasIcs = Boolean(data.hasCalendarIcs);
             setBackendHasCalendarIcs(hasIcs);
             backendHasCalendarIcsRef.current = hasIcs;
 
             if (data.hasGeminiKey) {
-              setState((prev) => ({
-                ...prev,
-                settings: {
-                  ...prev.settings,
-                  voiceMode:
-                    prev.settings.voiceMode === 'local'
-                      ? 'gemini-live'
-                      : prev.settings.voiceMode,
-                },
-              }));
+              setState((prev) => {
+                const curMode = prev.settings.voiceMode;
+                let nextMode = curMode;
+                if (hasDirectLive && curMode === 'local') {
+                  nextMode = 'gemini-live';
+                } else if (
+                  !hasDirectLive &&
+                  (curMode === 'local' ||
+                    (curMode === 'gemini-live' && !prev.settings.sessionGeminiApiKey.trim()))
+                ) {
+                  nextMode = 'gemini-flash';
+                }
+                if (nextMode === curMode) return prev;
+                return {
+                  ...prev,
+                  settings: {
+                    ...prev.settings,
+                    voiceMode: nextMode,
+                  },
+                };
+              });
             }
 
             if (hasIcs) {
@@ -271,6 +286,7 @@ export function useCompaneroStore() {
       .catch(() => {
         setBackendAvailable(false);
         setBackendHasGeminiKey(false);
+        setBackendHasDirectLive(false);
         setBackendHasCalendarIcs(false);
         backendHasCalendarIcsRef.current = false;
       });
@@ -858,6 +874,7 @@ export function useCompaneroStore() {
     nextBlock,
     backendAvailable,
     backendHasGeminiKey,
+    backendHasDirectLive,
     backendHasCalendarIcs,
     calendarSource,
     calendarSyncing,

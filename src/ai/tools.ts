@@ -100,6 +100,9 @@ export const LIVE_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
   },
 ];
 
+export const STANDARD_FUNCTION_DECLARATIONS: FunctionDeclaration[] =
+  LIVE_FUNCTION_DECLARATIONS.map(({ behavior: _behavior, ...rest }) => rest);
+
 export const INTERACTIONS_FUNCTION_TOOLS = LIVE_FUNCTION_DECLARATIONS.map((decl) => ({
   type: 'function' as const,
   name: decl.name!,

@@ -8,6 +8,7 @@ interface SettingsSheetProps {
   state: AppState;
   backendAvailable: boolean;
   backendHasGeminiKey: boolean;
+  backendHasDirectLive: boolean;
   backendHasCalendarIcs: boolean;
   calendarSource: 'ics' | 'oauth' | 'demo' | 'none';
   calendarSyncing: boolean;
@@ -31,6 +32,7 @@ export function SettingsSheet({
   state,
   backendAvailable,
   backendHasGeminiKey,
+  backendHasDirectLive,
   backendHasCalendarIcs,
   calendarSource,
   calendarSyncing,
@@ -178,8 +180,12 @@ export function SettingsSheet({
           </div>
 
           <p className="small-hint">
-            Servidor local: {backendAvailable ? 'Activo' : 'No detectado'} · Clave en
-            servidor (.env): {backendHasGeminiKey ? 'Configurada' : 'No configurada'}
+            Servidor: {backendAvailable ? 'Activo' : 'No detectado'} · Gemini:{' '}
+            {backendHasGeminiKey
+              ? backendHasDirectLive
+                ? 'Live + Flash activos'
+                : 'Gemini 3.8 Flash activo (AI Gateway)'
+              : 'Sin clave de servidor'}
           </p>
 
           <select
@@ -189,12 +195,14 @@ export function SettingsSheet({
               onUpdateSettings({ voiceMode: e.target.value as VoiceEngineMode })
             }
           >
+            <option value="gemini-flash">Gemini 3.8 Flash + Voz navegador (Recomendado)</option>
             <option value="local">Modo Local Offline (Web Speech + NLP)</option>
-            <option value="gemini-flash">Gemini 3.8 Flash + Voz navegador</option>
-            <option value="gemini-live">Gemini 3.8 Live (Audio nativo tiempo real)</option>
+            <option value="gemini-live">
+              Gemini 3.8 Live (requiere clave API directa en sesión)
+            </option>
           </select>
 
-          {!backendHasGeminiKey ? (
+          {!backendHasGeminiKey || settings.voiceMode === 'gemini-live' ? (
             <div>
               <label className="small-hint" htmlFor="session-gemini-key">
                 Clave Gemini opcional (solo en memoria de esta sesión, nunca se guarda en disco):

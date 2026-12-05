@@ -3,10 +3,22 @@ import type { Config, Context } from '@netlify/functions';
 
 export default async (_req: Request, _context: Context): Promise<Response> => {
   const apiKey = (Netlify.env.get('GEMINI_API_KEY') || '').trim();
+  const gatewayBaseUrl = (Netlify.env.get('GOOGLE_GEMINI_BASE_URL') || '').trim();
+
   if (!apiKey) {
     return Response.json(
-      { error: 'GEMINI_API_KEY no configurada en las variables de Netlify (scope Functions).' },
+      { error: 'GEMINI_API_KEY no configurada en las variables de Netlify.' },
       { status: 503, headers: { 'Cache-Control': 'no-store' } }
+    );
+  }
+
+  if (gatewayBaseUrl) {
+    return Response.json(
+      {
+        error: 'Netlify AI Gateway usa modo Gemini 3.8 Flash con voz.',
+        fallbackToFlash: true,
+      },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } }
     );
   }
 

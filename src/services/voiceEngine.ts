@@ -1,7 +1,7 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, type Content } from '@google/genai';
 import { sanitizeForSpeech } from '../ai/systemPrompt.ts';
 import {
-  INTERACTIONS_FUNCTION_TOOLS,
+  STANDARD_FUNCTION_DECLARATIONS,
   ToolExecutionCallbacks,
   executeToolCall,
 } from '../ai/tools.ts';
@@ -179,14 +179,14 @@ export function startSpeechRecognition(callbacks: {
 export interface ChatTurnResult {
   replyText: string;
   toolsExecuted: string[];
-  interactionId?: string;
+  historyContents?: Content[];
 }
 
 export async function runGeminiFlashTurn(params: {
   userText: string;
   systemPrompt: string;
   toolCallbacks: ToolExecutionCallbacks;
-  previousInteractionId?: string;
+  historyContents?: Content[];
   sessionApiKey?: string;
   hasBackend?: boolean;
 }): Promise<ChatTurnResult> {
@@ -194,26 +194,26 @@ export async function runGeminiFlashTurn(params: {
     userText,
     systemPrompt,
     toolCallbacks,
-    previousInteractionId,
+    historyContents = [],
     sessionApiKey,
     hasBackend,
   } = params;
 
   const executed: string[] = [];
+  const contents: Content[] = [
+    ...historyContents.slice(-10),
+    { role: 'user', parts: [{ text: userText }] },
+  ];
 
   if (hasBackend) {
-    let currentInput: unknown = userText;
-    let prevId = previousInteractionId;
-
     for (let round = 0; round < 3; round++) {
       const resp = await fetch('/api/ai/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          input: currentInput,
+          contents,
           systemInstruction: systemPrompt,
-          previousInteractionId: prevId,
-          tools: INTERACTIONS_FUNCTION_TOOLS,
+          functionDeclarations: STANDARD_FUNCTION_DECLARATIONS,
         }),
       });
 
@@ -223,106 +223,102 @@ export async function runGeminiFlashTurn(params: {
       }
 
       const data = (await resp.json()) as {
-        id?: string;
-        output_text?: string;
-        function_calls?: Array<{
+        text?: string;
+        modelContent?: Content | null;
+        functionCalls?: Array<{
           id: string;
           name: string;
-          arguments: Record<string, unknown>;
+          args: Record<string, unknown>;
         }>;
       };
 
-      prevId = data.id || prevId;
-      const calls = data.function_calls || [];
+      if (data.modelContent) {
+        contents.push(data.modelContent);
+      }
 
+      const calls = data.functionCalls || [];
       if (calls.length === 0) {
+        const cleanReply = sanitizeForSpeech(data.text || 'Listo, aquí sigo contigo.');
+        if (!data.modelContent) {
+          contents.push({ role: 'model', parts: [{ text: cleanReply }] });
+        }
         return {
-          replyText: sanitizeForSpeech(
-            data.output_text || 'Listo, aquí sigo contigo.'
-          ),
+          replyText: cleanReply,
           toolsExecuted: executed,
-          interactionId: prevId,
+          historyContents: contents,
         };
       }
 
-      const results = [];
+      const functionResponseParts = [];
       for (const call of calls) {
-        const toolResult = await executeToolCall(
-          call.name,
-          call.arguments,
-          toolCallbacks
-        );
+        const toolResult = await executeToolCall(call.name, call.args, toolCallbacks);
         executed.push(call.name);
-        results.push({
-          type: 'function_result',
-          call_id: call.id,
-          name: call.name,
-          result: JSON.stringify(toolResult),
+        functionResponseParts.push({
+          functionResponse: {
+            name: call.name,
+            response: toolResult,
+          },
         });
       }
-      currentInput = results;
+      contents.push({ role: 'user', parts: functionResponseParts });
     }
   }
 
   if (sessionApiKey?.trim()) {
     const ai = new GoogleGenAI({ apiKey: sessionApiKey.trim() });
-    let currentInput: string | Array<Record<string, unknown>> = userText;
-    let prevId: string | undefined = previousInteractionId;
-
-    interface InteractionStepLike {
-      type: string;
-      id?: string;
-      name?: string;
-      arguments?: Record<string, unknown>;
-    }
-    interface InteractionResultLike {
-      id?: string;
-      output_text?: string;
-      steps?: InteractionStepLike[];
-    }
 
     for (let round = 0; round < 3; round++) {
-      const interaction = (await ai.interactions.create({
+      const resp = await ai.models.generateContent({
         model: 'gemini-3.8-flash',
-        system_instruction: systemPrompt,
-        tools: INTERACTIONS_FUNCTION_TOOLS,
-        previous_interaction_id: prevId,
-        input: currentInput as never,
-      })) as unknown as InteractionResultLike;
+        contents,
+        config: {
+          systemInstruction: systemPrompt,
+          tools: [{ functionDeclarations: STANDARD_FUNCTION_DECLARATIONS }],
+        },
+      });
 
-      prevId = interaction.id || prevId;
-      const steps = interaction.steps || [];
-      const calls = steps.filter(
-        (s): s is InteractionStepLike & { id: string; name: string } =>
-          s.type === 'function_call' && Boolean(s.id) && Boolean(s.name)
-      );
+      const modelContent = resp.candidates?.[0]?.content;
+      if (modelContent) {
+        contents.push(modelContent);
+      }
 
+      const calls = resp.functionCalls || [];
       if (calls.length === 0) {
+        const textFromParts =
+          modelContent?.parts
+            ?.map((p) => (typeof p.text === 'string' ? p.text : ''))
+            .join('')
+            .trim() || '';
+        const cleanReply = sanitizeForSpeech(
+          textFromParts || resp.text || 'Listo, ya quedó actualizado.'
+        );
+        if (!modelContent) {
+          contents.push({ role: 'model', parts: [{ text: cleanReply }] });
+        }
         return {
-          replyText: sanitizeForSpeech(
-            interaction.output_text || 'Listo, ya quedó actualizado.'
-          ),
+          replyText: cleanReply,
           toolsExecuted: executed,
-          interactionId: prevId,
+          historyContents: contents,
         };
       }
 
-      const results: Array<Record<string, unknown>> = [];
+      const functionResponseParts = [];
       for (const call of calls) {
+        const name = call.name || '';
         const toolResult = await executeToolCall(
-          call.name,
-          call.arguments,
+          name,
+          (call.args || {}) as Record<string, unknown>,
           toolCallbacks
         );
-        executed.push(call.name);
-        results.push({
-          type: 'function_result',
-          call_id: call.id,
-          name: call.name,
-          result: JSON.stringify(toolResult),
+        if (name) executed.push(name);
+        functionResponseParts.push({
+          functionResponse: {
+            name,
+            response: toolResult,
+          },
         });
       }
-      currentInput = results;
+      contents.push({ role: 'user', parts: functionResponseParts });
     }
   }
 

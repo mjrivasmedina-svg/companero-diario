@@ -29,6 +29,7 @@ loadLocalEnv();
 
 const PORT = Number(process.env.PORT || 8787);
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const GOOGLE_GEMINI_BASE_URL = (process.env.GOOGLE_GEMINI_BASE_URL || '').trim();
 const GOOGLE_CALENDAR_ICS_URL = (process.env.GOOGLE_CALENDAR_ICS_URL || '').trim();
 
 function readJsonBody(req) {
@@ -59,13 +60,24 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
+function extractText(content) {
+  if (!content?.parts?.length) return '';
+  return content.parts
+    .map((p) => (typeof p.text === 'string' ? p.text : ''))
+    .join('')
+    .trim();
+}
+
 const server = createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
 
   if (req.method === 'GET' && url.pathname === '/api/health') {
+    const isAiGateway = Boolean(GOOGLE_GEMINI_BASE_URL);
     return sendJson(res, 200, {
       ok: true,
       hasGeminiKey: Boolean(GEMINI_API_KEY),
+      hasDirectLiveSupport: Boolean(GEMINI_API_KEY) && !isAiGateway,
+      usingAiGateway: isAiGateway,
       hasCalendarIcs: Boolean(GOOGLE_CALENDAR_ICS_URL),
       liveModel: 'gemini-3.8-live',
       flashModel: 'gemini-3.8-flash',
@@ -128,31 +140,46 @@ const server = createServer(async (req, res) => {
     });
   }
 
-  const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+  const ai = new GoogleGenAI({});
 
   if (req.method === 'POST' && url.pathname === '/api/ai/chat') {
     try {
       const body = await readJsonBody(req);
-      const interaction = await ai.interactions.create({
+      const contents =
+        Array.isArray(body.contents) && body.contents.length > 0
+          ? body.contents
+          : body.input
+            ? [{ role: 'user', parts: [{ text: String(body.input) }] }]
+            : [];
+
+      if (contents.length === 0) {
+        return sendJson(res, 400, { error: 'Falta mensaje de entrada.' });
+      }
+
+      const resp = await ai.models.generateContent({
         model: 'gemini-3.8-flash',
-        system_instruction: body.systemInstruction || undefined,
-        tools: Array.isArray(body.tools) ? body.tools : undefined,
-        previous_interaction_id: body.previousInteractionId || undefined,
-        input: body.input,
+        contents,
+        config: {
+          systemInstruction: body.systemInstruction || undefined,
+          tools:
+            Array.isArray(body.functionDeclarations) && body.functionDeclarations.length > 0
+              ? [{ functionDeclarations: body.functionDeclarations }]
+              : undefined,
+        },
       });
 
-      const functionCalls = (interaction.steps || [])
-        .filter((s) => s.type === 'function_call')
-        .map((s) => ({
-          id: s.id,
-          name: s.name,
-          arguments: s.arguments || {},
-        }));
+      const modelContent = resp.candidates?.[0]?.content || null;
+      const text = extractText(modelContent) || (resp.text || '').trim();
+      const functionCalls = (resp.functionCalls || []).map((fc, idx) => ({
+        id: fc.id || `fc_${idx}`,
+        name: fc.name || '',
+        args: fc.args || {},
+      }));
 
       return sendJson(res, 200, {
-        id: interaction.id,
-        output_text: interaction.output_text || '',
-        function_calls: functionCalls,
+        text,
+        functionCalls,
+        modelContent,
       });
     } catch (err) {
       return sendJson(res, 500, {
@@ -182,14 +209,16 @@ Reglas:
 - primer_micro_paso: UNA acción física concreta de menos de 3 minutos. Si coincide con estas tareas de alta fricción (${frictionTasks}), haz el micro-paso de menos de 90 segundos.
 Devuelve SOLO un JSON con formato: {"items": [{"titulo": string, "categoria": "ANCLA"|"SECUNDARIA", "carga_mental": "ALTA"|"MEDIA"|"BAJA", "duracion_estimada_min": number, "primer_micro_paso": string, "estado": "BANDEJA"|"MANANA", "urgente": boolean, "prioridad": number}]}.`;
 
-      const interaction = await ai.interactions.create({
+      const resp = await ai.models.generateContent({
         model: 'gemini-3.8-flash',
-        system_instruction: instruction,
-        input: rawText,
-        response_mime_type: 'application/json',
+        contents: rawText,
+        config: {
+          systemInstruction: instruction,
+          responseMimeType: 'application/json',
+        },
       });
 
-      const textOut = (interaction.output_text || '{}').trim();
+      const textOut = (resp.text || '{}').trim();
       const jsonMatch = textOut.match(/\{[\s\S]*\}/);
       const parsed = jsonMatch ? JSON.parse(jsonMatch[0]) : { items: [] };
       return sendJson(res, 200, {
@@ -203,6 +232,12 @@ Devuelve SOLO un JSON con formato: {"items": [{"titulo": string, "categoria": "A
   }
 
   if (req.method === 'POST' && url.pathname === '/api/voice/ephemeral-token') {
+    if (GOOGLE_GEMINI_BASE_URL) {
+      return sendJson(res, 400, {
+        error: 'Netlify AI Gateway usa modo Gemini 3.8 Flash con voz.',
+        fallbackToFlash: true,
+      });
+    }
     try {
       const alphaAi = new GoogleGenAI({
         apiKey: GEMINI_API_KEY,

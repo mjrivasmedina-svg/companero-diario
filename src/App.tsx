@@ -149,6 +149,7 @@ export function App() {
         nextBlock={nextBlock}
         systemPrompt={store.voiceSystemPrompt}
         backendHasGeminiKey={store.backendHasGeminiKey}
+        backendHasDirectLive={store.backendHasDirectLive}
         toolCallbacks={store.toolCallbacks}
         onAppendMessage={store.appendVoiceMessage}
         onClose={() => setVoiceOpen(false)}
@@ -159,6 +160,7 @@ export function App() {
         state={state}
         backendAvailable={store.backendAvailable}
         backendHasGeminiKey={store.backendHasGeminiKey}
+        backendHasDirectLive={store.backendHasDirectLive}
         backendHasCalendarIcs={store.backendHasCalendarIcs}
         calendarSource={store.calendarSource}
         calendarSyncing={store.calendarSyncing}

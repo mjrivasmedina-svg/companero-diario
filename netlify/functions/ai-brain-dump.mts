@@ -1,15 +1,11 @@
 import { GoogleGenAI } from '@google/genai';
 import type { Config, Context } from '@netlify/functions';
 
-interface InteractionResultLike {
-  output_text?: string;
-}
-
 export default async (req: Request, _context: Context): Promise<Response> => {
   const apiKey = (Netlify.env.get('GEMINI_API_KEY') || '').trim();
   if (!apiKey) {
     return Response.json(
-      { error: 'GEMINI_API_KEY no configurada en las variables de Netlify (scope Functions).' },
+      { error: 'GEMINI_API_KEY no configurada en las variables de Netlify.' },
       { status: 503, headers: { 'Cache-Control': 'no-store' } }
     );
   }
@@ -41,15 +37,17 @@ Reglas:
 - primer_micro_paso: UNA acción física concreta de menos de 3 minutos. Si coincide con estas tareas de alta fricción (${frictionTasks}), haz el micro-paso de menos de 90 segundos.
 Devuelve SOLO un JSON con formato: {"items": [{"titulo": string, "categoria": "ANCLA"|"SECUNDARIA", "carga_mental": "ALTA"|"MEDIA"|"BAJA", "duracion_estimada_min": number, "primer_micro_paso": string, "estado": "BANDEJA"|"MANANA", "urgente": boolean, "prioridad": number}]}.`;
 
-    const ai = new GoogleGenAI({ apiKey });
-    const interaction = (await ai.interactions.create({
+    const ai = new GoogleGenAI({});
+    const resp = await ai.models.generateContent({
       model: 'gemini-3.8-flash',
-      system_instruction: instruction,
-      input: rawText,
-      response_mime_type: 'application/json',
-    })) as unknown as InteractionResultLike;
+      contents: rawText,
+      config: {
+        systemInstruction: instruction,
+        responseMimeType: 'application/json',
+      },
+    });
 
-    const textOut = (interaction.output_text || '{}').trim();
+    const textOut = (resp.text || '{}').trim();
     const jsonMatch = textOut.match(/\{[\s\S]*\}/);
     const parsed = jsonMatch ? (JSON.parse(jsonMatch[0]) as { items?: unknown[] }) : { items: [] };
 

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'companero-diario-v2';
+const CACHE_NAME = 'companero-diario-v3';
 const APP_SHELL = [
   '/',
   '/index.html',
