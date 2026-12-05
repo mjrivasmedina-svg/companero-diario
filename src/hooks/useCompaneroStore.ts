@@ -30,6 +30,7 @@ import {
 import {
   createDemoCalendarEvents,
   fetchCalendarWindow,
+  fetchIcsCalendarWindow,
   requestGoogleCalendarToken,
 } from '../services/googleCalendarApi.ts';
 import { speakWithBargeIn } from '../services/voiceEngine.ts';
@@ -111,11 +112,14 @@ export function useCompaneroStore() {
   const [nowTick, setNowTick] = useState<Date>(() => new Date());
   const [backendAvailable, setBackendAvailable] = useState<boolean>(false);
   const [backendHasGeminiKey, setBackendHasGeminiKey] = useState<boolean>(false);
+  const [backendHasCalendarIcs, setBackendHasCalendarIcs] = useState<boolean>(false);
+  const [calendarSource, setCalendarSource] = useState<'ics' | 'oauth' | 'demo' | 'none'>('demo');
   const [calendarSyncing, setCalendarSyncing] = useState<boolean>(false);
   const [calendarError, setCalendarError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const googleAccessTokenRef = useRef<string | null>(null);
+  const backendHasCalendarIcsRef = useRef<boolean>(false);
   const stateRef = useRef<AppState>(state);
   stateRef.current = state;
 
@@ -131,75 +135,65 @@ export function useCompaneroStore() {
     savePersistedState(state);
   }, [state]);
 
-  // Comprobar servidor local opcional (/api/health)
-  useEffect(() => {
-    fetch('/api/health')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { ok?: boolean; hasGeminiKey?: boolean } | null) => {
-        if (data?.ok) {
-          setBackendAvailable(true);
-          setBackendHasGeminiKey(Boolean(data.hasGeminiKey));
-          if (data.hasGeminiKey) {
-            setState((prev) => ({
-              ...prev,
-              settings: {
-                ...prev.settings,
-                voiceMode:
-                  prev.settings.voiceMode === 'local'
-                    ? 'gemini-live'
-                    : prev.settings.voiceMode,
-              },
-            }));
-          }
-        }
-      })
-      .catch(() => {
-        setBackendAvailable(false);
-        setBackendHasGeminiKey(false);
-      });
-  }, []);
-
-  // Sincronización de Google Calendar
+  // Sincronización de Google Calendar (OAuth 2.0, iCal privado .ics o demo)
   const syncCalendar = useCallback(
-    async (interactive: boolean = false, overrideUseDemo?: boolean): Promise<string> => {
+    async (
+      interactive: boolean = false,
+      overrideUseDemo?: boolean,
+      overrideUseIcs?: boolean
+    ): Promise<string> => {
       setCalendarSyncing(true);
       setCalendarError(null);
       try {
         const now = new Date();
         const current = stateRef.current;
+        const useIcs =
+          overrideUseIcs !== undefined
+            ? overrideUseIcs
+            : backendHasCalendarIcsRef.current;
         const useDemo =
           overrideUseDemo !== undefined
             ? overrideUseDemo
-            : current.settings.useDemoCalendar;
+            : current.settings.useDemoCalendar && !useIcs;
+
         let events: CalendarEventRaw[];
         let connected = current.calendarConnected;
+        let nextSource: 'ics' | 'oauth' | 'demo' | 'none' = 'none';
 
-        if (useDemo && !interactive && !googleAccessTokenRef.current) {
-          events = createDemoCalendarEvents(now);
-        } else {
-          let token = googleAccessTokenRef.current;
-          if (!token && interactive) {
-            token = await requestGoogleCalendarToken(
-              current.settings.googleClientId,
-              true
-            );
-            googleAccessTokenRef.current = token;
+        if (interactive) {
+          const token =
+            googleAccessTokenRef.current ||
+            (await requestGoogleCalendarToken(current.settings.googleClientId, true));
+          googleAccessTokenRef.current = token;
+          events = await fetchCalendarWindow(token, now);
+          connected = true;
+          nextSource = 'oauth';
+        } else if (googleAccessTokenRef.current) {
+          events = await fetchCalendarWindow(googleAccessTokenRef.current, now);
+          connected = true;
+          nextSource = 'oauth';
+        } else if (!useDemo && useIcs) {
+          const icsResp = await fetchIcsCalendarWindow(now);
+          if (icsResp.configured) {
+            events = icsResp.items;
             connected = true;
-          }
-          if (!token) {
-            if (useDemo) {
-              events = createDemoCalendarEvents(now);
-            } else if (interactive) {
-              throw new Error('Conecta tu cuenta de Google Calendar para sincronizar.');
-            } else {
-              events = [];
-            }
+            nextSource = 'ics';
           } else {
-            events = await fetchCalendarWindow(token, now);
-            connected = true;
+            events = [];
+            connected = false;
+            nextSource = 'none';
           }
+        } else if (useDemo) {
+          events = createDemoCalendarEvents(now);
+          connected = false;
+          nextSource = 'demo';
+        } else {
+          events = [];
+          connected = false;
+          nextSource = 'none';
         }
 
+        setCalendarSource(nextSource);
         const translated = translateCalendarEvents(events, getTodayKey(now));
         setState((prev) =>
           buildRecalculatedState(
@@ -212,7 +206,7 @@ export function useCompaneroStore() {
               lastCalendarSyncIso: now.toISOString(),
               calendarConnected: connected,
               settings:
-                connected && interactive
+                nextSource === 'oauth' || nextSource === 'ics'
                   ? { ...prev.settings, useDemoCalendar: false }
                   : prev.settings,
             },
@@ -235,6 +229,52 @@ export function useCompaneroStore() {
     },
     []
   );
+
+  // Comprobar servidor / Netlify Functions (/api/health)
+  useEffect(() => {
+    fetch('/api/health')
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (
+          data: {
+            ok?: boolean;
+            hasGeminiKey?: boolean;
+            hasCalendarIcs?: boolean;
+          } | null
+        ) => {
+          if (data?.ok) {
+            setBackendAvailable(true);
+            setBackendHasGeminiKey(Boolean(data.hasGeminiKey));
+            const hasIcs = Boolean(data.hasCalendarIcs);
+            setBackendHasCalendarIcs(hasIcs);
+            backendHasCalendarIcsRef.current = hasIcs;
+
+            if (data.hasGeminiKey) {
+              setState((prev) => ({
+                ...prev,
+                settings: {
+                  ...prev.settings,
+                  voiceMode:
+                    prev.settings.voiceMode === 'local'
+                      ? 'gemini-live'
+                      : prev.settings.voiceMode,
+                },
+              }));
+            }
+
+            if (hasIcs) {
+              void syncCalendar(false, false, true);
+            }
+          }
+        }
+      )
+      .catch(() => {
+        setBackendAvailable(false);
+        setBackendHasGeminiKey(false);
+        setBackendHasCalendarIcs(false);
+        backendHasCalendarIcsRef.current = false;
+      });
+  }, [syncCalendar]);
 
   // Sincronizar al abrir y al volver de segundo plano (visibilitychange)
   useEffect(() => {
@@ -818,6 +858,8 @@ export function useCompaneroStore() {
     nextBlock,
     backendAvailable,
     backendHasGeminiKey,
+    backendHasCalendarIcs,
+    calendarSource,
     calendarSyncing,
     calendarError,
     toastMessage,

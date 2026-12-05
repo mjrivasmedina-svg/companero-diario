@@ -159,6 +159,8 @@ export function App() {
         state={state}
         backendAvailable={store.backendAvailable}
         backendHasGeminiKey={store.backendHasGeminiKey}
+        backendHasCalendarIcs={store.backendHasCalendarIcs}
+        calendarSource={store.calendarSource}
         calendarSyncing={store.calendarSyncing}
         calendarError={store.calendarError}
         onClose={() => setSettingsOpen(false)}

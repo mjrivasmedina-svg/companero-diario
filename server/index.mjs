@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
+import { parseIcsToCalendarEvents } from '../src/engine/icsParser.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = join(__dirname, '..');
@@ -28,6 +29,7 @@ loadLocalEnv();
 
 const PORT = Number(process.env.PORT || 8787);
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const GOOGLE_CALENDAR_ICS_URL = (process.env.GOOGLE_CALENDAR_ICS_URL || '').trim();
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -64,9 +66,60 @@ const server = createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       hasGeminiKey: Boolean(GEMINI_API_KEY),
+      hasCalendarIcs: Boolean(GOOGLE_CALENDAR_ICS_URL),
       liveModel: 'gemini-3.8-live',
       flashModel: 'gemini-3.8-flash',
     });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/calendar/ics') {
+    if (!GOOGLE_CALENDAR_ICS_URL) {
+      return sendJson(res, 200, { configured: false, items: [] });
+    }
+    const safeUrl = GOOGLE_CALENDAR_ICS_URL.replace(/^webcal:\/\//i, 'https://');
+    if (!/^https:\/\//i.test(safeUrl)) {
+      return sendJson(res, 400, {
+        configured: false,
+        items: [],
+        error: 'GOOGLE_CALENDAR_ICS_URL debe ser una URL HTTPS válida.',
+      });
+    }
+    try {
+      const now = new Date();
+      const timeMin =
+        url.searchParams.get('timeMin') ||
+        new Date(now.getTime() - 12 * 3600 * 1000).toISOString();
+      const timeMax =
+        url.searchParams.get('timeMax') ||
+        new Date(now.getTime() + 48 * 3600 * 1000).toISOString();
+
+      const upstream = await fetch(safeUrl, {
+        headers: {
+          'User-Agent': 'CompaneroDiario/1.0',
+          Accept: 'text/calendar, text/plain;q=0.9, */*;q=0.8',
+        },
+      });
+      if (!upstream.ok) {
+        return sendJson(res, 502, {
+          configured: true,
+          items: [],
+          error: `Google Calendar devolvió HTTP ${upstream.status}.`,
+        });
+      }
+      const icsText = await upstream.text();
+      const items = parseIcsToCalendarEvents(icsText, timeMin, timeMax);
+      return sendJson(res, 200, {
+        configured: true,
+        items,
+        syncedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      return sendJson(res, 500, {
+        configured: true,
+        items: [],
+        error: err instanceof Error ? err.message : 'Error leyendo el enlace iCal.',
+      });
+    }
   }
 
   if (!GEMINI_API_KEY) {

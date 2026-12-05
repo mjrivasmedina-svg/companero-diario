@@ -152,3 +152,35 @@ export async function fetchCalendarWindow(
   const json = (await response.json()) as { items?: CalendarEventRaw[] };
   return Array.isArray(json.items) ? json.items : [];
 }
+
+export interface IcsSyncResponse {
+  configured: boolean;
+  items: CalendarEventRaw[];
+  syncedAt?: string;
+  error?: string;
+}
+
+export async function fetchIcsCalendarWindow(
+  baseDate: Date = new Date()
+): Promise<IcsSyncResponse> {
+  const { timeMin, timeMax } = getLocalDayBounds(baseDate);
+  const params = new URLSearchParams({ timeMin, timeMax });
+
+  const response = await fetch(`/api/calendar/ics?${params.toString()}`, {
+    headers: { Accept: 'application/json' },
+  });
+
+  const data = (await response.json().catch(() => ({}))) as Partial<IcsSyncResponse>;
+  if (!response.ok) {
+    throw new Error(
+      data.error || `No pude sincronizar tu calendario iCal (${response.status}).`
+    );
+  }
+
+  return {
+    configured: Boolean(data.configured),
+    items: Array.isArray(data.items) ? data.items : [],
+    syncedAt: data.syncedAt,
+    error: data.error,
+  };
+}

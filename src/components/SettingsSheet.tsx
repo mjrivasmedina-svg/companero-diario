@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Calendar, Cpu, RefreshCw, RotateCcw, Sparkles, X } from 'lucide-react';
 import { formatDeviationForPrompt } from '../engine/adaptiveMemory.ts';
 import { AppSettings, AppState, VoiceEngineMode } from '../types/domain.ts';
@@ -7,12 +8,18 @@ interface SettingsSheetProps {
   state: AppState;
   backendAvailable: boolean;
   backendHasGeminiKey: boolean;
+  backendHasCalendarIcs: boolean;
+  calendarSource: 'ics' | 'oauth' | 'demo' | 'none';
   calendarSyncing: boolean;
   calendarError: string | null;
   onClose: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onUpdateMemory: (patch: Partial<AppState['memory']>) => void;
-  onSyncCalendar: (interactive: boolean, overrideUseDemo?: boolean) => Promise<string>;
+  onSyncCalendar: (
+    interactive: boolean,
+    overrideUseDemo?: boolean,
+    overrideUseIcs?: boolean
+  ) => Promise<string>;
   onSimulateTransition: (
     target: 'T_MINUS_10' | 'T_ZERO' | 'T_PLUS_3' | 'T_FIN'
   ) => void;
@@ -24,6 +31,8 @@ export function SettingsSheet({
   state,
   backendAvailable,
   backendHasGeminiKey,
+  backendHasCalendarIcs,
+  calendarSource,
   calendarSyncing,
   calendarError,
   onClose,
@@ -33,6 +42,8 @@ export function SettingsSheet({
   onSimulateTransition,
   onResetDay,
 }: SettingsSheetProps) {
+  const [showOAuthAdvanced, setShowOAuthAdvanced] = useState(false);
+
   if (!open) return null;
 
   const { settings, memory } = state;
@@ -49,33 +60,49 @@ export function SettingsSheet({
 
         {/* Google Calendar */}
         <div className="section-card">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
-            <Calendar size={18} />
-            <span>Google Calendar (solo lectura)</span>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+              <Calendar size={18} />
+              <span>Google Calendar (solo lectura)</span>
+            </div>
+            {backendHasCalendarIcs && !settings.useDemoCalendar ? (
+              <span className="category-badge">iCal activo</span>
+            ) : null}
           </div>
 
-          <label className="small-hint" htmlFor="gcal-client-id">
-            Client ID de Google OAuth 2.0 (scope: calendar.readonly)
-          </label>
-          <input
-            id="gcal-client-id"
-            type="text"
-            className="field-input"
-            placeholder="123456-abc.apps.googleusercontent.com"
-            value={settings.googleClientId}
-            onChange={(e) => onUpdateSettings({ googleClientId: e.target.value })}
-          />
+          {backendHasCalendarIcs ? (
+            <p className="small-hint">
+              Sincronizado automáticamente vía tu enlace secreto iCal (<code>.ics</code>)
+              sin caducidad de sesión.
+            </p>
+          ) : (
+            <p className="small-hint">
+              Para sincronizar automáticamente sin iniciar sesión cada hora, agrega la
+              variable privada <code>GOOGLE_CALENDAR_ICS_URL</code> (scope Functions) en
+              Netlify y re-despliega.
+            </p>
+          )}
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button
               type="button"
               className="btn-primary"
               style={{ flex: 1, minHeight: 46 }}
-              onClick={() => void onSyncCalendar(true)}
+              onClick={() =>
+                void onSyncCalendar(
+                  !backendHasCalendarIcs && Boolean(settings.googleClientId.trim()),
+                  false,
+                  backendHasCalendarIcs
+                )
+              }
               disabled={calendarSyncing}
             >
               <RefreshCw size={16} />
-              {calendarSyncing ? 'Sincronizando...' : 'Conectar Google Calendar'}
+              {calendarSyncing
+                ? 'Sincronizando...'
+                : backendHasCalendarIcs
+                  ? 'Sincronizar ahora'
+                  : 'Conectar Google Calendar'}
             </button>
 
             <button
@@ -85,12 +112,46 @@ export function SettingsSheet({
               onClick={() => {
                 const nextDemo = !settings.useDemoCalendar;
                 onUpdateSettings({ useDemoCalendar: nextDemo });
-                void onSyncCalendar(false, nextDemo);
+                void onSyncCalendar(false, nextDemo, nextDemo ? false : backendHasCalendarIcs);
               }}
             >
               {settings.useDemoCalendar ? 'Demo: ON' : 'Demo: OFF'}
             </button>
           </div>
+
+          <button
+            type="button"
+            className="icon-chip-btn"
+            style={{ alignSelf: 'flex-start' }}
+            onClick={() => setShowOAuthAdvanced((v) => !v)}
+          >
+            {showOAuthAdvanced ? 'Ocultar opción OAuth 2.0' : 'Opción avanzada: OAuth 2.0'}
+          </button>
+
+          {showOAuthAdvanced ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <label className="small-hint" htmlFor="gcal-client-id">
+                Client ID de Google OAuth 2.0 (scope: calendar.readonly)
+              </label>
+              <input
+                id="gcal-client-id"
+                type="text"
+                className="field-input"
+                placeholder="123456-abc.apps.googleusercontent.com"
+                value={settings.googleClientId}
+                onChange={(e) => onUpdateSettings({ googleClientId: e.target.value })}
+              />
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ minHeight: 42 }}
+                onClick={() => void onSyncCalendar(true)}
+                disabled={calendarSyncing}
+              >
+                Iniciar sesión con OAuth 2.0
+              </button>
+            </div>
+          ) : null}
 
           {calendarError ? (
             <p className="small-hint" style={{ color: 'var(--accent-amber-deep)' }}>
@@ -98,11 +159,13 @@ export function SettingsSheet({
             </p>
           ) : (
             <p className="small-hint">
-              {state.calendarConnected
-                ? 'Conectado a tu cuenta real.'
-                : settings.useDemoCalendar
-                  ? 'Usando eventos demo locales (incluye cita médica con traslado de 35 min y notas discretas).'
-                  : 'Sin eventos cargados.'}
+              {calendarSource === 'ics'
+                ? 'Fuente activa: enlace secreto iCal (.ics).'
+                : calendarSource === 'oauth'
+                  ? 'Conectado a tu cuenta real vía OAuth.'
+                  : settings.useDemoCalendar
+                    ? 'Usando eventos demo locales (incluye cita médica con traslado de 35 min y notas discretas).'
+                    : 'Sin eventos cargados.'}
             </p>
           )}
         </div>

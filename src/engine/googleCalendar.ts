@@ -53,14 +53,19 @@ export function translateCalendarEvents(
     const isTransparent = ev.transparency === 'transparent';
 
     if (isAllDay || isTransparent) {
-      const eventDay = ev.start?.date
-        ? ev.start.date
-        : ev.start?.dateTime
-          ? getTodayKey(new Date(ev.start.dateTime))
-          : null;
-
-      if (targetDayKey && eventDay && eventDay !== targetDayKey) {
-        continue;
+      if (targetDayKey) {
+        if (isAllDay && ev.start?.date) {
+          const startDay = ev.start.date;
+          const endDay = ev.end?.date;
+          const coversTarget =
+            endDay && endDay > startDay
+              ? targetDayKey >= startDay && targetDayKey < endDay
+              : targetDayKey === startDay;
+          if (!coversTarget) continue;
+        } else if (ev.start?.dateTime) {
+          const eventDay = getTodayKey(new Date(ev.start.dateTime));
+          if (eventDay !== targetDayKey) continue;
+        }
       }
 
       const timeLabel = isAllDay
